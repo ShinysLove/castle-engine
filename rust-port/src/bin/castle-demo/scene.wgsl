@@ -1,6 +1,6 @@
 struct Scene {
     view_projection: mat4x4<f32>,
-    model: mat4x4<f32>,
+    rotation: vec2<f32>,
 }
 
 @group(0) @binding(0) var<uniform> scene: Scene;
@@ -10,14 +10,18 @@ struct VertexOutput {
     @location(0) @interpolate(flat) light: f32,
 }
 
+fn rotate_y(v: vec3<f32>, sine: f32, cosine: f32) -> vec3<f32> {
+    return vec3<f32>(cosine * v.x + sine * v.z, v.y, cosine * v.z - sine * v.x);
+}
+
 @vertex
 fn vs_main(
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) instance: vec4<f32>,
 ) -> VertexOutput {
-    let world = (scene.model * vec4<f32>(position * instance.w, 1.0)).xyz + instance.xyz;
-    let world_normal = (scene.model * vec4<f32>(normal, 0.0)).xyz;
+    let world = rotate_y(position, scene.rotation.x, scene.rotation.y) * instance.w + instance.xyz;
+    let world_normal = rotate_y(normal, scene.rotation.x, scene.rotation.y);
     let light_dir = normalize(vec3<f32>(0.4, 0.8, 0.5));
     var output: VertexOutput;
     output.position = scene.view_projection * vec4<f32>(world, 1.0);

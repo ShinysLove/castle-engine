@@ -13,7 +13,16 @@ use super::{
 };
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
-const MATRIX_BYTES: wgpu::BufferAddress = size_of::<[[f32; 4]; 4]>() as wgpu::BufferAddress;
+const ROTATION_OFFSET: wgpu::BufferAddress =
+    std::mem::offset_of!(SceneUniforms, rotation) as wgpu::BufferAddress;
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SceneUniforms {
+    view_projection: [[f32; 4]; 4],
+    rotation: [f32; 2],
+    padding: [f32; 2],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -39,7 +48,8 @@ pub struct Renderer {
     uniforms: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     vertices: wgpu::Buffer,
-    vertex_count: u32,
+    indices: wgpu::Buffer,
+    index_count: u32,
     instance_buffer: wgpu::Buffer,
     instances: Vec<Instance>,
     visible_count: u32,
@@ -160,8 +170,8 @@ impl Renderer {
             cache: None,
         });
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Camera and model matrices"),
-            size: 2 * MATRIX_BYTES,
+            label: Some("Camera and rotation uniforms"),
+            size: size_of::<SceneUniforms>() as wgpu::BufferAddress,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -173,14 +183,19 @@ impl Renderer {
                 resource: uniforms.as_entire_binding(),
             }],
         });
-        let cube = box_vertices(Bounds {
+        let (cube_vertices, cube_indices) = box_geometry(Bounds {
             min: Vec3::splat(-CUBE_HALF_SIZE),
             max: Vec3::splat(CUBE_HALF_SIZE),
         });
         let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Cube vertices"),
-            contents: bytemuck::cast_slice(&cube),
+            contents: bytemuck::cast_slice(&cube_vertices),
             usage: wgpu::BufferUsages::VERTEX,
+        });
+        let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Cube indices"),
+            contents: bytemuck::cast_slice(&cube_indices),
+            usage: wgpu::BufferUsages::INDEX,
         });
         let instances = Instance::grid(options.instances);
         let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -204,7 +219,8 @@ impl Renderer {
             uniforms,
             bind_group,
             vertices,
-            vertex_count: cube.len() as u32,
+            indices,
+            index_count: cube_indices.len() as u32,
             instance_buffer,
             instances,
             visible_count: options.instances,
@@ -291,7 +307,7 @@ impl Renderer {
                 bytemuck::bytes_of(&view_projection.to_cols_array_2d()),
             );
             if self.culling {
-                let visible = visible_instances(&self.instances, view_projection);
+                let visible = visible_instances(&self.instances, view_projection, view);
                 if !visible.is_empty() {
                     self.queue.write_buffer(
                         &self.instance_buffer,
@@ -364,11 +380,12 @@ impl Renderer {
             .and_then(|(gpu, index)| gpu.sample_slot(&self.device, index));
         let encode_start = measurement_frame.map(|_| Instant::now());
         let angle = self.started.elapsed().as_secs_f32();
-        let model = Mat4::from_rotation_y(angle);
+        let (sine, cosine) = angle.sin_cos();
+        let rotation = [sine, cosine];
         self.queue.write_buffer(
             &self.uniforms,
-            MATRIX_BYTES,
-            bytemuck::bytes_of(&model.to_cols_array_2d()),
+            ROTATION_OFFSET,
+            bytemuck::bytes_of(&rotation),
         );
 
         let color = frame.texture.create_view(&Default::default());
@@ -409,13 +426,14 @@ impl Renderer {
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_vertex_buffer(0, self.vertices.slice(..));
             pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+            pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint16);
             if self.batched {
                 if self.visible_count > 0 {
-                    pass.draw(0..self.vertex_count, 0..self.visible_count);
+                    pass.draw_indexed(0..self.index_count, 0, 0..self.visible_count);
                 }
             } else {
                 for instance in 0..self.visible_count {
-                    pass.draw(0..self.vertex_count, instance..instance + 1);
+                    pass.draw_indexed(0..self.index_count, 0, instance..instance + 1);
                 }
             }
         }
@@ -443,7 +461,7 @@ impl Renderer {
     }
 }
 
-fn box_vertices(bounds: Bounds) -> Vec<Vertex> {
+fn box_geometry(bounds: Bounds) -> (Vec<Vertex>, Vec<u16>) {
     let min = bounds.min;
     let max = bounds.max;
     let points = [
@@ -464,14 +482,45 @@ fn box_vertices(bounds: Bounds) -> Vec<Vertex> {
         ([3, 7, 6, 2], Vec3::Y),
         ([0, 1, 5, 4], Vec3::NEG_Y),
     ];
-    let mut vertices = Vec::with_capacity(36);
-    for ([a, b, c, d], normal) in faces {
-        for index in [a, b, c, a, c, d] {
+    let mut vertices = Vec::with_capacity(24);
+    let mut indices = Vec::with_capacity(36);
+    for (face, normal) in faces {
+        let base = vertices.len() as u16;
+        indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        for index in face {
             vertices.push(Vertex {
                 position: points[index],
                 normal: normal.to_array(),
             });
         }
     }
-    vertices
+    (vertices, indices)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_box_preserves_outward_triangle_winding() {
+        let (vertices, indices) = box_geometry(Bounds {
+            min: -Vec3::ONE,
+            max: Vec3::ONE,
+        });
+        assert_eq!(vertices.len(), 24);
+        assert_eq!(indices.len(), 36);
+        for &[a, b, c] in indices.as_chunks::<3>().0 {
+            let a = vertices[usize::from(a)];
+            let b = vertices[usize::from(b)];
+            let c = vertices[usize::from(c)];
+            assert_eq!(a.normal, b.normal);
+            assert_eq!(a.normal, c.normal);
+            let origin = Vec3::from_array(a.position);
+            let ab = Vec3::from_array(b.position) - origin;
+            let ac = Vec3::from_array(c.position) - origin;
+            let normal = Vec3::from_array(a.normal);
+            assert!(ab.cross(ac).dot(normal) > 0.0);
+            assert!(origin.dot(normal) > 0.0);
+        }
+    }
 }
