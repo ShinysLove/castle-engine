@@ -1,0 +1,11 @@
+[package]
+name = "castle-rust"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.32"
+pollster = "0.4"
+wgpu = "29.0.4"
+winit = "0.30"
