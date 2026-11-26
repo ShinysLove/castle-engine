@@ -7,6 +7,32 @@ const QUERY_BYTES: wgpu::BufferAddress = size_of::<[u64; 2]>() as wgpu::BufferAd
 const WARMUP_FRAMES: u32 = 60;
 const GPU_SAMPLE_INTERVAL: usize = 8;
 
+#[derive(Default)]
+pub struct FpsCounter {
+    started: Option<Instant>,
+    frames: u32,
+}
+
+impl FpsCounter {
+    pub fn record(&mut self, shown_at: Instant) -> Option<f64> {
+        let Some(started) = self.started else {
+            self.started = Some(shown_at);
+            return None;
+        };
+
+        self.frames += 1;
+        let interval = shown_at - started;
+        if interval < Duration::from_millis(500) {
+            return None;
+        }
+
+        let fps = f64::from(self.frames) / interval.as_secs_f64();
+        self.started = Some(shown_at);
+        self.frames = 0;
+        Some(fps)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct CpuTiming {
     pub acquire: Duration,

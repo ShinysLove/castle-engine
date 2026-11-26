@@ -4,7 +4,7 @@ mod scene;
 
 use std::{error::Error, sync::Arc};
 
-use profiling::Benchmark;
+use profiling::{Benchmark, FpsCounter};
 use renderer::Renderer;
 use winit::{
     application::ApplicationHandler,
@@ -17,13 +17,15 @@ use winit::{
 
 type AppError = Box<dyn Error>;
 
-const USAGE: &str = "castle-demo [--instances N] [--size WIDTHxHEIGHT] [--no-culling] [--no-instancing] [--smoke | --benchmark FRAMES]";
+const WINDOW_TITLE: &str = "Castle Rust / wgpu";
+const USAGE: &str = "castle-demo [--instances N] [--size WIDTHxHEIGHT] [--no-vsync] [--no-culling] [--no-instancing] [--smoke | --benchmark FRAMES]";
 
 struct Options {
     instances: u32,
     size: Option<PhysicalSize<u32>>,
     culling: bool,
     batched: bool,
+    no_vsync: bool,
     smoke: bool,
     benchmark: Option<usize>,
 }
@@ -35,6 +37,7 @@ impl Options {
             size: None,
             culling: true,
             batched: true,
+            no_vsync: false,
             smoke: false,
             benchmark: None,
         };
@@ -54,6 +57,7 @@ impl Options {
                 }
                 "--no-culling" => options.culling = false,
                 "--no-instancing" => options.batched = false,
+                "--no-vsync" => options.no_vsync = true,
                 "--smoke" => options.smoke = true,
                 _ => return Err(format!("unknown option {arg}; usage: {USAGE}").into()),
             }
@@ -82,6 +86,7 @@ fn main() -> Result<(), AppError> {
         failure: None,
         frames_left: options.smoke.then_some(3),
         benchmark: options.benchmark.map(Benchmark::new),
+        fps_counter: (!options.smoke && options.benchmark.is_none()).then(FpsCounter::default),
         options,
     };
     EventLoop::new()?.run_app(&mut app)?;
@@ -102,6 +107,7 @@ struct App {
     failure: Option<AppError>,
     frames_left: Option<usize>,
     benchmark: Option<Benchmark>,
+    fps_counter: Option<FpsCounter>,
     options: Options,
 }
 
@@ -133,6 +139,20 @@ impl App {
                 event_loop.exit();
                 return Ok(());
             }
+            if let Some(counter) = self.fps_counter.as_mut()
+                && let Some(fps) = counter.record(shown_at)
+            {
+                let mode = if renderer.vsync_is_disabled() {
+                    " | VSync off"
+                } else {
+                    ""
+                };
+                window.set_title(&format!("{WINDOW_TITLE} | {fps:.0} FPS{mode}"));
+            }
+        } else if !frame.redraw
+            && let Some(counter) = self.fps_counter.as_mut()
+        {
+            *counter = FpsCounter::default();
         }
         if frame.redraw {
             window.request_redraw();
@@ -148,7 +168,7 @@ impl ApplicationHandler for App {
         }
         let result = (|| -> Result<_, AppError> {
             let attributes = Window::default_attributes()
-                .with_title("Castle Rust / wgpu")
+                .with_title(WINDOW_TITLE)
                 .with_resizable(self.benchmark.is_none());
             let attributes = match (self.options.size, self.benchmark.is_some()) {
                 (Some(size), _) => attributes.with_inner_size(size),
@@ -189,10 +209,20 @@ impl ApplicationHandler for App {
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
+                if (size.width == 0 || size.height == 0)
+                    && let Some(counter) = self.fps_counter.as_mut()
+                {
+                    *counter = FpsCounter::default();
+                }
                 renderer.resize(size);
                 window.request_redraw();
             }
             WindowEvent::Occluded(false) => window.request_redraw(),
+            WindowEvent::Occluded(true) => {
+                if let Some(counter) = self.fps_counter.as_mut() {
+                    *counter = FpsCounter::default();
+                }
+            }
             WindowEvent::RedrawRequested => {
                 if let Err(error) = self.redraw(event_loop) {
                     self.failure = Some(error);

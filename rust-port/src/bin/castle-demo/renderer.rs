@@ -45,6 +45,7 @@ pub struct Renderer {
     visible_count: u32,
     batched: bool,
     culling: bool,
+    require_immediate: bool,
     view_projection: Option<Mat4>,
     gpu_timing: Option<GpuProfiler>,
     depth: Option<wgpu::TextureView>,
@@ -83,7 +84,17 @@ impl Renderer {
         {
             config.format = format;
         }
-        if options.benchmark.is_some() {
+        if options.no_vsync {
+            if !capabilities
+                .present_modes
+                .contains(&wgpu::PresentMode::Immediate)
+            {
+                return Err(
+                    "the current GPU surface does not support --no-vsync (Immediate mode)".into(),
+                );
+            }
+            config.present_mode = wgpu::PresentMode::Immediate;
+        } else if options.benchmark.is_some() {
             config.present_mode = wgpu::PresentMode::Fifo;
             for mode in [wgpu::PresentMode::Immediate, wgpu::PresentMode::Mailbox] {
                 if capabilities.present_modes.contains(&mode) {
@@ -199,6 +210,7 @@ impl Renderer {
             visible_count: options.instances,
             batched: options.batched,
             culling: options.culling,
+            require_immediate: options.no_vsync,
             view_projection: None,
             gpu_timing,
             depth: None,
@@ -211,6 +223,10 @@ impl Renderer {
 
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
+    }
+
+    pub fn vsync_is_disabled(&self) -> bool {
+        self.config.present_mode == wgpu::PresentMode::Immediate
     }
 
     pub fn print_benchmark_scene(&self) {
@@ -327,6 +343,9 @@ impl Renderer {
                     .present_modes
                     .contains(&self.config.present_mode)
                 {
+                    if self.require_immediate {
+                        return Err("the recreated GPU surface does not support --no-vsync".into());
+                    }
                     self.config.present_mode = wgpu::PresentMode::Fifo;
                 }
                 self.surface = surface;
