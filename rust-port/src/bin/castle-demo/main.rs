@@ -1,11 +1,14 @@
+mod profiling;
 mod renderer;
+mod scene;
 
 use std::{error::Error, sync::Arc};
 
+use profiling::Benchmark;
 use renderer::Renderer;
 use winit::{
     application::ApplicationHandler,
-    dpi::LogicalSize,
+    dpi::{LogicalSize, PhysicalSize},
     event::WindowEvent,
     event_loop::{ActiveEventLoop, EventLoop},
     keyboard::{Key, NamedKey},
@@ -14,23 +17,81 @@ use winit::{
 
 type AppError = Box<dyn Error>;
 
+const USAGE: &str = "castle-demo [--instances N] [--size WIDTHxHEIGHT] [--no-culling] [--no-instancing] [--smoke | --benchmark FRAMES]";
+
+struct Options {
+    instances: u32,
+    size: Option<PhysicalSize<u32>>,
+    culling: bool,
+    batched: bool,
+    smoke: bool,
+    benchmark: Option<usize>,
+}
+
+impl Options {
+    fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Self>, AppError> {
+        let mut options = Self {
+            instances: 1,
+            size: None,
+            culling: true,
+            batched: true,
+            smoke: false,
+            benchmark: None,
+        };
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--help" | "-h" => return Ok(None),
+                "--instances" => options.instances = parse_count(args.next(), 100_000)? as u32,
+                "--benchmark" => options.benchmark = Some(parse_count(args.next(), 100_000)?),
+                "--size" => {
+                    let dimensions = args.next().ok_or("--size expects WIDTHxHEIGHT")?;
+                    let (width, height) = dimensions
+                        .split_once('x')
+                        .ok_or("--size expects WIDTHxHEIGHT")?;
+                    let width = parse_count(Some(width), 4096)? as u32;
+                    let height = parse_count(Some(height), 4096)? as u32;
+                    options.size = Some(PhysicalSize::new(width, height));
+                }
+                "--no-culling" => options.culling = false,
+                "--no-instancing" => options.batched = false,
+                "--smoke" => options.smoke = true,
+                _ => return Err(format!("unknown option {arg}; usage: {USAGE}").into()),
+            }
+        }
+        if options.smoke && options.benchmark.is_some() {
+            return Err("--smoke and --benchmark are mutually exclusive".into());
+        }
+        Ok(Some(options))
+    }
+}
+
+fn parse_count(value: Option<impl AsRef<str>>, max: usize) -> Result<usize, AppError> {
+    value
+        .and_then(|value| value.as_ref().parse::<usize>().ok())
+        .filter(|number| (1..=max).contains(number))
+        .ok_or_else(|| format!("expected a positive integer up to {max}").into())
+}
+
 fn main() -> Result<(), AppError> {
-    let mut args = std::env::args().skip(1);
-    let smoke = match (args.next().as_deref(), args.next()) {
-        (None, None) => false,
-        (Some("--smoke"), None) => true,
-        _ => return Err("usage: castle-demo [--smoke]".into()),
+    let Some(options) = Options::parse(std::env::args().skip(1))? else {
+        println!("{USAGE}");
+        return Ok(());
     };
     let mut app = App {
         state: None,
         failure: None,
-        frames_left: smoke.then_some(3),
+        frames_left: options.smoke.then_some(3),
+        benchmark: options.benchmark.map(Benchmark::new),
+        options,
     };
     EventLoop::new()?.run_app(&mut app)?;
     match app.failure {
         Some(error) => Err(error),
         None if app.frames_left.is_some_and(|left| left > 0) => {
             Err("demo exited before presenting all smoke-test frames".into())
+        }
+        None if app.benchmark.is_some() => {
+            Err("demo exited before completing the benchmark".into())
         }
         None => Ok(()),
     }
@@ -40,6 +101,44 @@ struct App {
     state: Option<(Arc<Window>, Renderer)>,
     failure: Option<AppError>,
     frames_left: Option<usize>,
+    benchmark: Option<Benchmark>,
+    options: Options,
+}
+
+impl App {
+    fn redraw(&mut self, event_loop: &ActiveEventLoop) -> Result<(), AppError> {
+        let Some((window, renderer)) = self.state.as_mut() else {
+            return Ok(());
+        };
+        let measurement_frame = self
+            .benchmark
+            .as_ref()
+            .and_then(Benchmark::measurement_frame);
+        let frame = renderer.draw(window, measurement_frame)?;
+        if let Some(shown_at) = frame.shown_at {
+            if let Some(left) = self.frames_left.as_mut() {
+                *left -= 1;
+                if *left == 0 {
+                    println!("Presented 3 frames on {}", renderer.adapter_name());
+                    event_loop.exit();
+                    return Ok(());
+                }
+            }
+            if let Some(benchmark) = self.benchmark.as_mut()
+                && benchmark.record(shown_at, frame.cpu_timing)
+            {
+                renderer.print_benchmark_scene();
+                benchmark.print(renderer.finish_gpu_timing()?);
+                self.benchmark = None;
+                event_loop.exit();
+                return Ok(());
+            }
+        }
+        if frame.redraw {
+            window.request_redraw();
+        }
+        Ok(())
+    }
 }
 
 impl ApplicationHandler for App {
@@ -50,11 +149,17 @@ impl ApplicationHandler for App {
         let result = (|| -> Result<_, AppError> {
             let attributes = Window::default_attributes()
                 .with_title("Castle Rust / wgpu")
-                .with_inner_size(LogicalSize::new(800, 600));
+                .with_resizable(self.benchmark.is_none());
+            let attributes = match (self.options.size, self.benchmark.is_some()) {
+                (Some(size), _) => attributes.with_inner_size(size),
+                (None, true) => attributes.with_inner_size(PhysicalSize::new(800, 600)),
+                (None, false) => attributes.with_inner_size(LogicalSize::new(800, 600)),
+            };
             let window = Arc::new(event_loop.create_window(attributes)?);
             let renderer = pollster::block_on(Renderer::new(
                 event_loop.owned_display_handle(),
                 window.clone(),
+                &self.options,
             ))?;
             window.request_redraw();
             Ok((window, renderer))
@@ -88,27 +193,12 @@ impl ApplicationHandler for App {
                 window.request_redraw();
             }
             WindowEvent::Occluded(false) => window.request_redraw(),
-            WindowEvent::RedrawRequested => match renderer.draw(window) {
-                Ok(frame) => {
-                    if frame.presented
-                        && let Some(left) = self.frames_left.as_mut()
-                    {
-                        *left -= 1;
-                        if *left == 0 {
-                            println!("Presented 3 frames on {}", renderer.adapter_name());
-                            event_loop.exit();
-                            return;
-                        }
-                    }
-                    if frame.redraw {
-                        window.request_redraw();
-                    }
-                }
-                Err(error) => {
+            WindowEvent::RedrawRequested => {
+                if let Err(error) = self.redraw(event_loop) {
                     self.failure = Some(error);
                     event_loop.exit();
                 }
-            },
+            }
             _ => {}
         }
     }

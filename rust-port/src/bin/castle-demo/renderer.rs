@@ -6,7 +6,14 @@ use glam::{Mat4, Vec3};
 use wgpu::{CurrentSurfaceTexture, util::DeviceExt};
 use winit::{dpi::PhysicalSize, event_loop::OwnedDisplayHandle, window::Window};
 
+use super::{
+    Options,
+    profiling::{CpuTiming, GpuProfiler},
+    scene::{CUBE_HALF_SIZE, Instance, visible_instances},
+};
+
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
+const MATRIX_BYTES: wgpu::BufferAddress = size_of::<[[f32; 4]; 4]>() as wgpu::BufferAddress;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -15,16 +22,10 @@ struct Vertex {
     normal: [f32; 3],
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct Uniforms {
-    view_projection: [[f32; 4]; 4],
-    model: [[f32; 4]; 4],
-}
-
 pub struct Frame {
-    pub presented: bool,
+    pub shown_at: Option<Instant>,
     pub redraw: bool,
+    pub cpu_timing: Option<CpuTiming>,
 }
 
 pub struct Renderer {
@@ -39,6 +40,13 @@ pub struct Renderer {
     bind_group: wgpu::BindGroup,
     vertices: wgpu::Buffer,
     vertex_count: u32,
+    instance_buffer: wgpu::Buffer,
+    instances: Vec<Instance>,
+    visible_count: u32,
+    batched: bool,
+    culling: bool,
+    view_projection: Option<Mat4>,
+    gpu_timing: Option<GpuProfiler>,
     depth: Option<wgpu::TextureView>,
     started: Instant,
     adapter_name: String,
@@ -48,6 +56,7 @@ impl Renderer {
     pub async fn new(
         display: OwnedDisplayHandle,
         window: Arc<Window>,
+        options: &Options,
     ) -> Result<Self, Box<dyn Error>> {
         let instance = wgpu::Instance::new(
             wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(display)),
@@ -66,16 +75,33 @@ impl Renderer {
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or("GPU cannot render to the window surface")?;
-        if let Some(format) = surface
-            .get_capabilities(&adapter)
+        let capabilities = surface.get_capabilities(&adapter);
+        if let Some(format) = capabilities
             .formats
             .into_iter()
             .find(wgpu::TextureFormat::is_srgb)
         {
             config.format = format;
         }
+        if options.benchmark.is_some() {
+            config.present_mode = wgpu::PresentMode::Fifo;
+            for mode in [wgpu::PresentMode::Immediate, wgpu::PresentMode::Mailbox] {
+                if capabilities.present_modes.contains(&mode) {
+                    config.present_mode = mode;
+                    break;
+                }
+            }
+        }
+        let timestamp_feature = wgpu::Features::TIMESTAMP_QUERY;
+        let profile_gpu =
+            options.benchmark.is_some() && adapter.features().contains(timestamp_feature);
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
+                required_features: if profile_gpu {
+                    timestamp_feature
+                } else {
+                    wgpu::Features::empty()
+                },
                 required_limits: wgpu::Limits::downlevel_defaults()
                     .using_resolution(adapter.limits()),
                 ..Default::default()
@@ -91,11 +117,14 @@ impl Renderer {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
-                }],
+                buffers: &[
+                    wgpu::VertexBufferLayout {
+                        array_stride: size_of::<Vertex>() as wgpu::BufferAddress,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+                    },
+                    Instance::LAYOUT,
+                ],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -121,7 +150,7 @@ impl Renderer {
         });
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Camera and model matrices"),
-            size: std::mem::size_of::<Uniforms>() as u64,
+            size: 2 * MATRIX_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -134,14 +163,25 @@ impl Renderer {
             }],
         });
         let cube = box_vertices(Bounds {
-            min: Vec3::splat(-0.75),
-            max: Vec3::splat(0.75),
+            min: Vec3::splat(-CUBE_HALF_SIZE),
+            max: Vec3::splat(CUBE_HALF_SIZE),
         });
         let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Cube vertices"),
             contents: bytemuck::cast_slice(&cube),
             usage: wgpu::BufferUsages::VERTEX,
         });
+        let instances = Instance::grid(options.instances);
+        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Visible cube instances"),
+            size: (instances.len() * size_of::<Instance>()) as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        if !options.culling {
+            queue.write_buffer(&instance_buffer, 0, bytemuck::cast_slice(&instances));
+        }
+        let gpu_timing = profile_gpu.then(|| GpuProfiler::new(&device, &queue));
         let mut renderer = Self {
             instance,
             adapter,
@@ -154,6 +194,13 @@ impl Renderer {
             bind_group,
             vertices,
             vertex_count: cube.len() as u32,
+            instance_buffer,
+            instances,
+            visible_count: options.instances,
+            batched: options.batched,
+            culling: options.culling,
+            view_projection: None,
+            gpu_timing,
             depth: None,
             started: Instant::now(),
             adapter_name,
@@ -164,6 +211,31 @@ impl Renderer {
 
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
+    }
+
+    pub fn print_benchmark_scene(&self) {
+        let draw_calls = if self.batched {
+            u32::from(self.visible_count > 0)
+        } else {
+            self.visible_count
+        };
+        println!(
+            "{}; {}x{}; {:?}; {} / {} instances; {} draw calls",
+            self.adapter_name,
+            self.config.width,
+            self.config.height,
+            self.config.present_mode,
+            self.visible_count,
+            self.instances.len(),
+            draw_calls,
+        );
+    }
+
+    pub fn finish_gpu_timing(&mut self) -> Result<Option<Vec<f64>>, wgpu::PollError> {
+        self.gpu_timing
+            .take()
+            .map(|profile| profile.finish(&self.device))
+            .transpose()
     }
 
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
@@ -189,20 +261,51 @@ impl Renderer {
             view_formats: &[],
         });
         self.depth = Some(depth.create_view(&Default::default()));
+
+        let aspect = size.width as f32 / size.height as f32;
+        let projection = Mat4::perspective_rh(50.0_f32.to_radians(), aspect, 0.1, 50.0);
+        let view = Mat4::look_at_rh(Vec3::new(2.7, 1.9, 3.8), Vec3::ZERO, Vec3::Y);
+        let view_projection = projection * view;
+        // Only the camera or viewport can change visibility. The bounds enclose every rotation.
+        if self.view_projection != Some(view_projection) {
+            self.view_projection = Some(view_projection);
+            self.queue.write_buffer(
+                &self.uniforms,
+                0,
+                bytemuck::bytes_of(&view_projection.to_cols_array_2d()),
+            );
+            if self.culling {
+                let visible = visible_instances(&self.instances, view_projection);
+                if !visible.is_empty() {
+                    self.queue.write_buffer(
+                        &self.instance_buffer,
+                        0,
+                        bytemuck::cast_slice(&visible),
+                    );
+                }
+                self.visible_count = visible.len() as u32;
+            }
+        }
     }
 
-    pub fn draw(&mut self, window: &Arc<Window>) -> Result<Frame, Box<dyn Error>> {
+    pub fn draw(
+        &mut self,
+        window: &Arc<Window>,
+        measurement_frame: Option<usize>,
+    ) -> Result<Frame, Box<dyn Error>> {
         let waiting = Frame {
-            presented: false,
+            shown_at: None,
             redraw: false,
+            cpu_timing: None,
         };
         let retrying = Frame {
-            presented: false,
             redraw: true,
+            ..waiting
         };
         let Some(depth) = &self.depth else {
             return Ok(waiting);
         };
+        let acquire_start = measurement_frame.map(|_| Instant::now());
         let (frame, suboptimal) = match self.surface.get_current_texture() {
             CurrentSurfaceTexture::Success(frame) => (frame, false),
             CurrentSurfaceTexture::Suboptimal(frame) => (frame, true),
@@ -214,14 +317,17 @@ impl Renderer {
             }
             CurrentSurfaceTexture::Lost => {
                 let surface = self.instance.create_surface(window.clone())?;
-                if !surface
-                    .get_capabilities(&self.adapter)
-                    .formats
-                    .contains(&self.config.format)
-                {
+                let capabilities = surface.get_capabilities(&self.adapter);
+                if !capabilities.formats.contains(&self.config.format) {
                     return Err(
                         "recreated window surface does not support the pipeline format".into(),
                     );
+                }
+                if !capabilities
+                    .present_modes
+                    .contains(&self.config.present_mode)
+                {
+                    self.config.present_mode = wgpu::PresentMode::Fifo;
                 }
                 self.surface = surface;
                 self.resize(window.inner_size());
@@ -231,19 +337,19 @@ impl Renderer {
                 return Err("window surface validation failed".into());
             }
         };
-
-        let aspect = self.config.width as f32 / self.config.height as f32;
-        let projection = Mat4::perspective_rh(50.0_f32.to_radians(), aspect, 0.1, 50.0);
-        let view = Mat4::look_at_rh(Vec3::new(2.7, 1.9, 3.8), Vec3::ZERO, Vec3::Y);
+        let acquired = acquire_start.map(|start| start.elapsed());
+        let gpu_slot = self
+            .gpu_timing
+            .as_mut()
+            .zip(measurement_frame)
+            .and_then(|(gpu, index)| gpu.sample_slot(&self.device, index));
+        let encode_start = measurement_frame.map(|_| Instant::now());
         let angle = self.started.elapsed().as_secs_f32();
         let model = Mat4::from_rotation_y(angle);
         self.queue.write_buffer(
             &self.uniforms,
-            0,
-            bytemuck::bytes_of(&Uniforms {
-                view_projection: (projection * view).to_cols_array_2d(),
-                model: model.to_cols_array_2d(),
-            }),
+            MATRIX_BYTES,
+            bytemuck::bytes_of(&model.to_cols_array_2d()),
         );
 
         let color = frame.texture.create_view(&Default::default());
@@ -273,22 +379,47 @@ impl Renderer {
                     }),
                     stencil_ops: None,
                 }),
+                timestamp_writes: self
+                    .gpu_timing
+                    .as_ref()
+                    .zip(gpu_slot)
+                    .map(|(gpu, _)| gpu.timestamp_writes()),
                 ..Default::default()
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_vertex_buffer(0, self.vertices.slice(..));
-            pass.draw(0..self.vertex_count, 0..1);
+            pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+            if self.batched {
+                if self.visible_count > 0 {
+                    pass.draw(0..self.vertex_count, 0..self.visible_count);
+                }
+            } else {
+                for instance in 0..self.visible_count {
+                    pass.draw(0..self.vertex_count, instance..instance + 1);
+                }
+            }
+        }
+        if let Some((gpu, index)) = self.gpu_timing.as_mut().zip(gpu_slot) {
+            gpu.read_after_submit(&mut encoder, index);
         }
         self.queue.submit([encoder.finish()]);
+        let cpu_timing = acquired
+            .zip(encode_start)
+            .map(|(acquire, start)| CpuTiming {
+                acquire,
+                encode: start.elapsed(),
+            });
         window.pre_present_notify();
         frame.present();
+        let shown_at = Instant::now();
         if suboptimal {
             self.resize(window.inner_size());
         }
         Ok(Frame {
-            presented: true,
+            shown_at: Some(shown_at),
             redraw: true,
+            cpu_timing,
         })
     }
 }

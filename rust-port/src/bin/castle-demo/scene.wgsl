@@ -7,20 +7,25 @@ struct Scene {
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
-    @location(0) normal: vec3<f32>,
+    @location(0) @interpolate(flat) light: f32,
 }
 
 @vertex
-fn vs_main(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>) -> VertexOutput {
+fn vs_main(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) instance: vec4<f32>,
+) -> VertexOutput {
+    let world = (scene.model * vec4<f32>(position * instance.w, 1.0)).xyz + instance.xyz;
+    let world_normal = (scene.model * vec4<f32>(normal, 0.0)).xyz;
+    let light_dir = normalize(vec3<f32>(0.4, 0.8, 0.5));
     var output: VertexOutput;
-    output.position = scene.view_projection * scene.model * vec4<f32>(position, 1.0);
-    output.normal = (scene.model * vec4<f32>(normal, 0.0)).xyz;
+    output.position = scene.view_projection * vec4<f32>(world, 1.0);
+    output.light = 0.22 + 0.78 * max(dot(world_normal, light_dir), 0.0);
     return output;
 }
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let light = normalize(vec3<f32>(0.4, 0.8, 0.5));
-    let lit = 0.22 + 0.78 * max(dot(normalize(input.normal), light), 0.0);
-    return vec4<f32>(vec3<f32>(0.08, 0.63, 0.81) * lit, 1.0);
+    return vec4<f32>(vec3<f32>(0.08, 0.63, 0.81) * input.light, 1.0);
 }
